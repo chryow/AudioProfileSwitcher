@@ -153,6 +153,20 @@ public static class ProfileLogic
             changed = true;
         }
 
+        int clampedDelay = Math.Clamp(config.PushReleaseDelayMs, 0, 500);
+        if (config.PushReleaseDelayMs != clampedDelay)
+        {
+            config.PushReleaseDelayMs = clampedDelay;
+            changed = true;
+        }
+
+        int clampedLock = Math.Clamp(config.MicVolumeLockPercent, 0, 100);
+        if (config.MicVolumeLockPercent != clampedLock)
+        {
+            config.MicVolumeLockPercent = clampedLock;
+            changed = true;
+        }
+
         return changed;
     }
 
@@ -420,7 +434,9 @@ public static class ProfileLogic
 
     public static string? FindHotKeyConflict(AppConfig config, HotKeyTarget target, HotKeyBinding candidate)
     {
-        if (!candidate.IsEnabled) return null;
+        bool candidateAllowsNoMod = target == HotKeyTarget.Mute && config.MicMuteMode != MicMuteMode.Toggle;
+        bool candidateActive = candidateAllowsNoMod ? candidate.IsPushKeyEnabled : candidate.IsEnabled;
+        if (!candidateActive) return null;
 
         static HotKeyBinding GetBinding(AppConfig cfg, HotKeyTarget t) => t switch
         {
@@ -431,19 +447,28 @@ public static class ProfileLogic
             _ => cfg.MuteHotKey
         };
 
-        static string TargetName(HotKeyTarget t) => t switch
+        static string TargetName(AppConfig cfg, HotKeyTarget t) => t switch
         {
             HotKeyTarget.Card => "Cycle Cards",
             HotKeyTarget.Output => "Cycle Output",
             HotKeyTarget.Input => "Cycle Input",
             HotKeyTarget.ToggleWindow => "Show / Hide Window",
-            _ => "Toggle Mic Mute"
+            _ => cfg.MicMuteMode switch
+            {
+                MicMuteMode.PushToMute => "Push-to-Mute",
+                MicMuteMode.PushToTalk => "Push-to-Talk",
+                _ => "Toggle Mic Mute"
+            }
         };
 
         foreach (var other in Enum.GetValues<HotKeyTarget>())
         {
-            if (other != target && GetBinding(config, other).SameAs(candidate))
-                return TargetName(other);
+            if (other == target) continue;
+            bool otherAllowsNoMod = other == HotKeyTarget.Mute && config.MicMuteMode != MicMuteMode.Toggle;
+            var otherBinding = GetBinding(config, other);
+            bool otherActive = otherAllowsNoMod ? otherBinding.IsPushKeyEnabled : otherBinding.IsEnabled;
+            if (otherActive && otherBinding.Modifiers == candidate.Modifiers && otherBinding.Key == candidate.Key)
+                return TargetName(config, other);
         }
 
         if (config.JumpHotKeysEnabled && config.CardHotKey.IsEnabled)
@@ -459,7 +484,7 @@ public static class ProfileLogic
                 foreach (var other in Enum.GetValues<HotKeyTarget>())
                 {
                     if (other != target && IsJump(GetBinding(config, other), candidate.Modifiers))
-                        return TargetName(other);
+                        return TargetName(config, other);
                 }
             }
         }
@@ -1245,6 +1270,34 @@ public static class ProfileLogic
 
         return output;
     }
+
+    // ---- Mic Volume Lock (Anti-AGC) helpers -------------------------------------------------
+
+    /// <summary>
+    /// Resolves the effective locked microphone percentage when Mic Volume Lock is enabled.
+    /// If the active profile card specifies its own InputVolume, that card's volume takes precedence
+    /// so switching cards preserves each microphone's calibrated gain while still blocking external AGC.
+    /// </summary>
+    public static int? ResolveEffectiveMicLockTarget(
+        bool lockEnabled,
+        int globalLockPercent,
+        AudioCard? activeCard)
+    {
+        if (!lockEnabled) return null;
+        int raw = activeCard?.InputVolume ?? globalLockPercent;
+        return Math.Clamp(raw, 0, 100);
+    }
+
+    /// <summary>
+    /// Returns true when the live Windows capture volume scalar has drifted at least 1% away
+    /// from the locked target, avoiding infinite restore loops from audio-driver float rounding.
+    /// </summary>
+    public static bool ShouldEnforceMicVolumeLock(float currentScalar, int targetPercent)
+    {
+        if (float.IsNaN(currentScalar) || float.IsInfinity(currentScalar)) return false;
+        float targetScalar = Math.Clamp(targetPercent, 0, 100) / 100f;
+        return Math.Abs(currentScalar - targetScalar) >= 0.01f;
+    }
 }
 
 /// <summary>
@@ -1320,5 +1373,152 @@ public sealed class SingleFlightCoalescer
                 _queuedForce = false;
             }
         }
+    }
+}
+
+/// <summary>
+/// Deterministic state machine for Global Push-to-Mute and Push-to-Talk with configurable
+/// release-delay tail (prevents clipping the final syllable) and safe state restoration on mode switch / exit.
+/// </summary>
+public sealed class PushMicStateMachine
+{
+    private MicMuteMode _mode = MicMuteMode.Toggle;
+    private int _releaseDelayMs = 150;
+    private bool _engaged;
+    private bool _preHoldMuted;
+    private long _releaseAtMs = -1;
+
+    public MicMuteMode Mode => _mode;
+    public bool IsEngaged => _engaged;
+
+    public int ReleaseDelayMs
+    {
+        get => _releaseDelayMs;
+        set => _releaseDelayMs = Math.Clamp(value, 0, 500);
+    }
+
+    /// <summary>
+    /// Transitions into a new mute mode and returns the target mute state to apply immediately (if any).
+    /// Entering Push-to-Talk enforces resting muted state; leaving Push-to-Talk unmutes cleanly so the mic is never left stranded muted.
+    /// </summary>
+    public bool? SetMode(MicMuteMode nextMode)
+    {
+        if (_mode == nextMode) return null;
+
+        bool? desired = null;
+        if (_mode == MicMuteMode.PushToMute && _engaged)
+        {
+            desired = _preHoldMuted;
+        }
+        else if (_mode == MicMuteMode.PushToTalk && nextMode != MicMuteMode.PushToTalk)
+        {
+            desired = false;
+        }
+
+        _mode = nextMode;
+        _engaged = false;
+        _releaseAtMs = -1;
+        _preHoldMuted = false;
+
+        if (nextMode == MicMuteMode.PushToTalk)
+        {
+            desired = true;
+        }
+
+        return desired;
+    }
+
+    /// <summary>
+    /// Processes the live hardware key-pressed state at timestamp <paramref name="nowMs"/> and
+    /// returns the target mic mute state whenever a transition should be sent to CoreAudio.
+    /// </summary>
+    public bool? Update(bool isKeyDown, long nowMs, bool currentMicMuted)
+    {
+        if (_mode == MicMuteMode.Toggle) return null;
+
+        if (_mode == MicMuteMode.PushToMute)
+        {
+            if (!_engaged)
+            {
+                if (!isKeyDown) return null;
+                _engaged = true;
+                _releaseAtMs = -1;
+                _preHoldMuted = currentMicMuted;
+                return true; // mute while held
+            }
+
+            if (isKeyDown)
+            {
+                _releaseAtMs = -1;
+                return null;
+            }
+
+            if (_releaseDelayMs <= 0)
+            {
+                _engaged = false;
+                _releaseAtMs = -1;
+                return _preHoldMuted;
+            }
+
+            if (_releaseAtMs < 0)
+            {
+                _releaseAtMs = nowMs + _releaseDelayMs;
+                return null;
+            }
+
+            if (nowMs >= _releaseAtMs)
+            {
+                _engaged = false;
+                _releaseAtMs = -1;
+                return _preHoldMuted;
+            }
+
+            return null;
+        }
+
+        // PushToTalk: resting muted, live while held (+ release delay tail)
+        if (!_engaged)
+        {
+            if (!isKeyDown) return null;
+            _engaged = true;
+            _releaseAtMs = -1;
+            return false; // unmute while held
+        }
+
+        if (isKeyDown)
+        {
+            _releaseAtMs = -1;
+            return null;
+        }
+
+        if (_releaseDelayMs <= 0)
+        {
+            _engaged = false;
+            _releaseAtMs = -1;
+            return true;
+        }
+
+        if (_releaseAtMs < 0)
+        {
+            _releaseAtMs = nowMs + _releaseDelayMs;
+            return null;
+        }
+
+        if (nowMs >= _releaseAtMs)
+        {
+            _engaged = false;
+            _releaseAtMs = -1;
+            return true;
+        }
+
+        return null;
+    }
+
+    /// <summary>Returns the safe mute state to apply when the application closes.</summary>
+    public bool? GetShutdownRestoreMute()
+    {
+        if (_mode == MicMuteMode.PushToTalk) return false;
+        if (_mode == MicMuteMode.PushToMute && _engaged) return _preHoldMuted;
+        return null;
     }
 }

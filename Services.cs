@@ -34,6 +34,9 @@ public sealed class AudioService : IDisposable
     private MMDevice? _watchedCaptureDevice;
     private string? _watchedCaptureRawId;
     private int _watchedCaptureMuted = -1; // -1 = unknown, 0 = live, 1 = muted
+    private int _micVolumeLockTarget = -1; // -1 = unlocked, 0..100 = locked %
+    private int _micLockEnforcePending;
+    private long _lastMicLockNotifyTick;
     private bool _notifRegistered;
     private int _disposedFlag;
 
@@ -41,6 +44,9 @@ public sealed class AudioService : IDisposable
 
     /// <summary>Fired (off the UI thread) when endpoints, defaults, states, or mic mute state change.</summary>
     public event Action? StateChanged;
+
+    /// <summary>Fired (off the UI thread) when an external app alters mic gain and Mic Volume Lock restores it.</summary>
+    public event Action<int, int>? MicVolumeLockRestored;
 
     private sealed record EndpointEntry(Guid Id, string RawId, string FullName, MMDevice Device);
 
@@ -56,6 +62,16 @@ public sealed class AudioService : IDisposable
                 EnsureEnumeratorLocked();
             }
         });
+    }
+
+    public void SetMicVolumeLock(int? targetPercent, bool applyImmediately = true)
+    {
+        int next = targetPercent.HasValue ? Math.Clamp(targetPercent.Value, 0, 100) : -1;
+        int prev = Interlocked.Exchange(ref _micVolumeLockTarget, next);
+        if (next >= 0 && applyImmediately && prev != next && !IsDisposed)
+        {
+            ThreadPool.QueueUserWorkItem(_ => EnforceMicVolumeLock(notifyIfChanged: false));
+        }
     }
 
     private MMDeviceEnumerator? EnsureEnumeratorLocked()
@@ -142,6 +158,64 @@ public sealed class AudioService : IDisposable
         if (prev != next)
         {
             ThreadPool.QueueUserWorkItem(_ => RaiseStateChanged());
+        }
+
+        int lockedTarget = Volatile.Read(ref _micVolumeLockTarget);
+        if (lockedTarget >= 0 && ProfileLogic.ShouldEnforceMicVolumeLock(data.MasterVolume, lockedTarget))
+        {
+            if (Interlocked.Exchange(ref _micLockEnforcePending, 1) == 0)
+            {
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    Thread.Sleep(45);
+                    EnforceMicVolumeLock(notifyIfChanged: true);
+                });
+            }
+        }
+    }
+
+    private void EnforceMicVolumeLock(bool notifyIfChanged)
+    {
+        int? restoredFrom = null;
+        int targetSnapshot = -1;
+
+        lock (_lock)
+        {
+            Volatile.Write(ref _micLockEnforcePending, 0);
+            if (IsDisposed) return;
+
+            targetSnapshot = Volatile.Read(ref _micVolumeLockTarget);
+            if (targetSnapshot < 0) return;
+
+            try
+            {
+                using var mic = TryGetDefaultEndpoint(DataFlow.Capture, Role.Multimedia);
+                if (mic == null) return;
+
+                float cur = mic.AudioEndpointVolume.MasterVolumeLevelScalar;
+                if (ProfileLogic.ShouldEnforceMicVolumeLock(cur, targetSnapshot))
+                {
+                    int oldPct = Math.Clamp((int)Math.Round(cur * 100f), 0, 100);
+                    mic.AudioEndpointVolume.MasterVolumeLevelScalar = targetSnapshot / 100f;
+                    restoredFrom = oldPct;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Mic volume lock enforcement skipped: " + ex.Message);
+            }
+        }
+
+        if (notifyIfChanged && restoredFrom.HasValue && !IsDisposed)
+        {
+            long now = Environment.TickCount64;
+            long prevTick = Volatile.Read(ref _lastMicLockNotifyTick);
+            if (now - prevTick >= 1500 &&
+                Interlocked.CompareExchange(ref _lastMicLockNotifyTick, now, prevTick) == prevTick)
+            {
+                try { MicVolumeLockRestored?.Invoke(restoredFrom.Value, targetSnapshot); }
+                catch (Exception ex) { AppLog.Error("MicVolumeLockRestored handler failed", ex); }
+            }
         }
     }
 
@@ -280,12 +354,24 @@ public sealed class AudioService : IDisposable
             EnsureCaptureMuteSubscriptionLocked(dInRaw);
 
             bool micMuted = false;
+            int? inputVolumePercent = null;
             if (dIn != null)
             {
                 try
                 {
+                    int lockedTarget = Volatile.Read(ref _micVolumeLockTarget);
+                    if (lockedTarget >= 0)
+                    {
+                        float curScalar = dIn.AudioEndpointVolume.MasterVolumeLevelScalar;
+                        if (ProfileLogic.ShouldEnforceMicVolumeLock(curScalar, lockedTarget))
+                        {
+                            dIn.AudioEndpointVolume.MasterVolumeLevelScalar = lockedTarget / 100f;
+                        }
+                    }
+
                     micMuted = dIn.AudioEndpointVolume.Mute;
                     Interlocked.Exchange(ref _watchedCaptureMuted, micMuted ? 1 : 0);
+                    inputVolumePercent = SafeVolumePercent(dIn);
                 }
                 catch { }
             }
@@ -321,7 +407,8 @@ public sealed class AudioService : IDisposable
                 SafeGetFriendlyName(dIn),
                 micMuted,
                 defCommId,
-                SafeGetFriendlyName(dCommOut));
+                SafeGetFriendlyName(dCommOut),
+                inputVolumePercent);
         }
         finally
         {
@@ -399,7 +486,8 @@ public sealed class AudioService : IDisposable
         Guid? commOutputId = null,
         string? commOutputName = null,
         int? outputVolume = null,
-        int? inputVolume = null) =>
+        int? inputVolume = null,
+        int? micVolumeLockTarget = null) =>
         Task.Run(() =>
         {
             lock (_lock)
@@ -473,6 +561,8 @@ public sealed class AudioService : IDisposable
                         else
                         {
                             SetDefaultLocked(DataFlow.Capture, d.RawId, includeComm: true);
+                            if (inputVolume.HasValue && Volatile.Read(ref _micVolumeLockTarget) >= 0)
+                                Volatile.Write(ref _micVolumeLockTarget, Math.Clamp(inputVolume.Value, 0, 100));
                             ApplyVolumeIfNeeded(d.Device, inputVolume);
                             any = true;
                             if (byName) resolvedIn = d.Id;
@@ -483,6 +573,8 @@ public sealed class AudioService : IDisposable
                         using var curIn = TryGetDefaultEndpoint(DataFlow.Capture, Role.Multimedia);
                         if (curIn != null)
                         {
+                            if (Volatile.Read(ref _micVolumeLockTarget) >= 0)
+                                Volatile.Write(ref _micVolumeLockTarget, Math.Clamp(inputVolume.Value, 0, 100));
                             ApplyVolumeIfNeeded(curIn, inputVolume);
                             any = true;
                         }
@@ -493,6 +585,9 @@ public sealed class AudioService : IDisposable
                     DisposeEntries(outs);
                     DisposeEntries(ins);
                 }
+
+                if (any && micVolumeLockTarget.HasValue && Volatile.Read(ref _micVolumeLockTarget) >= 0)
+                    Volatile.Write(ref _micVolumeLockTarget, Math.Clamp(micVolumeLockTarget.Value, 0, 100));
 
                 var snap = any ? TakeSnapshotLocked() : null;
                 return new ApplyResult(
@@ -584,6 +679,32 @@ public sealed class AudioService : IDisposable
                 return new MuteToggleResult(mute, TakeSnapshotLocked());
             }
         });
+
+    /// <summary>Bounded best-effort mute restore during app shutdown so PTT/PTM never leaves the mic stranded muted.</summary>
+    public void TrySetMuteBestEffortOnShutdown(bool mute)
+    {
+        if (IsDisposed) return;
+        var restore = Task.Run(() =>
+        {
+            if (!Monitor.TryEnter(_lock, 200)) return;
+            try
+            {
+                if (IsDisposed) return;
+                using var mic = TryGetDefaultEndpoint(DataFlow.Capture, Role.Multimedia);
+                if (mic != null && mic.AudioEndpointVolume.Mute != mute)
+                {
+                    mic.AudioEndpointVolume.Mute = mute;
+                    Interlocked.Exchange(ref _watchedCaptureMuted, mute ? 1 : 0);
+                }
+            }
+            catch { }
+            finally
+            {
+                Monitor.Exit(_lock);
+            }
+        });
+        try { restore.Wait(300); } catch { }
+    }
 
     public void Dispose()
     {

@@ -613,6 +613,8 @@ internal sealed class LiveNowPanel : Control
     private string? _commShort;
     private string _inText = "—";
     private bool _micMuted;
+    private int? _micLockPercent;
+    private string? _micModeTag;
     private bool _hoverMicRow;
 
     public event Action? MicMuteToggleRequested;
@@ -625,15 +627,28 @@ internal sealed class LiveNowPanel : Control
         Height = 76;
     }
 
-    public void UpdateLiveState(string outName, string? commShort, string inName, bool micMuted)
+    public void UpdateLiveState(
+        string outName,
+        string? commShort,
+        string inName,
+        bool micMuted,
+        int? micLockPercent = null,
+        string? micModeTag = null)
     {
-        if (_outText == outName && _commShort == commShort && _inText == inName && _micMuted == micMuted)
+        if (_outText == outName &&
+            _commShort == commShort &&
+            _inText == inName &&
+            _micMuted == micMuted &&
+            _micLockPercent == micLockPercent &&
+            _micModeTag == micModeTag)
             return;
 
         _outText = outName;
         _commShort = commShort;
         _inText = inName;
         _micMuted = micMuted;
+        _micLockPercent = micLockPercent;
+        _micModeTag = micModeTag;
         Invalidate();
     }
 
@@ -731,13 +746,15 @@ internal sealed class LiveNowPanel : Control
         TextRenderer.DrawText(g, _outText, Theme.BodyBold, outTextRect, Theme.Ink,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
 
-        // ---- Row 2: Input (click-to-mute) ----
+        // ---- Row 2: Input (click-to-mute + optional PTT/PTM & LOCK stamps) ----
         int row2H = card.Bottom - midY;
         var micIconRect = new RectangleF(card.X + P(10), midY + (row2H - P(14)) / 2f, P(14), P(14));
         Gfx.DrawMicIcon(g, micIconRect, _micMuted ? Theme.Vermilion : Theme.FountainGreen, muted: _micMuted);
 
+        int stampH = P(17);
+        int stampY = midY + (row2H - stampH) / 2;
         int stampW = _micMuted ? P(56) : P(48);
-        var stampRect = new Rectangle(card.Right - P(8) - stampW, midY + (row2H - P(17)) / 2, stampW, P(17));
+        var stampRect = new Rectangle(card.Right - P(8) - stampW, stampY, stampW, stampH);
         if (_micMuted)
         {
             Gfx.FillAndStrokeRect(g, stampRect, 1, Theme.BrushVermilion, Theme.PenVermilion);
@@ -757,7 +774,33 @@ internal sealed class LiveNowPanel : Control
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
 
-        var inTextRect = new Rectangle(textLeft, midY, Math.Max(P(20), stampRect.X - P(8) - textLeft), row2H);
+        int inRight = stampRect.X - P(5);
+
+        if (!string.IsNullOrEmpty(_micModeTag))
+        {
+            int modeW = P(30);
+            var modeRect = new Rectangle(inRight - modeW, stampY, modeW, stampH);
+            Gfx.FillAndStrokeRect(g, modeRect, 1, Theme.BrushPaper, Theme.PenInk);
+            TextRenderer.DrawText(g, _micModeTag, Theme.MonoSmallBold, modeRect, Theme.Ink,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            inRight = modeRect.X - P(4);
+        }
+
+        if (_micLockPercent.HasValue)
+        {
+            string lockText = $"LOCK {_micLockPercent.Value}%";
+            int lockW = Math.Max(P(54), TextRenderer.MeasureText(g, lockText, Theme.MonoSmallBold).Width + P(8));
+            if (inRight - lockW > textLeft + P(52))
+            {
+                var lockRect = new Rectangle(inRight - lockW, stampY, lockW, stampH);
+                Gfx.FillAndStrokeRect(g, lockRect, 1, Theme.BrushPaper, Theme.PenRule);
+                TextRenderer.DrawText(g, lockText, Theme.MonoSmallBold, lockRect, Theme.Graphite,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                inRight = lockRect.X - P(5);
+            }
+        }
+
+        var inTextRect = new Rectangle(textLeft, midY, Math.Max(P(20), inRight - textLeft), row2H);
         TextRenderer.DrawText(g, _inText, Theme.Body, inTextRect, _micMuted ? Theme.Vermilion : Theme.Graphite,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
     }

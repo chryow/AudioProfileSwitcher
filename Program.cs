@@ -150,6 +150,29 @@ internal static class Native
         try { SetForegroundWindow(hwnd); } catch { }
     }
 
+    public static bool IsKeyDown(int virtualKey) =>
+        virtualKey > 0 && (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+
+    public static bool ControlKeyDown() => IsKeyDown(0x11); // VK_CONTROL
+    public static bool ShiftKeyDown() => IsKeyDown(0x10);   // VK_SHIFT
+    public static bool AltKeyDown() => IsKeyDown(0x12);     // VK_MENU
+
     public static bool WinKeyDown() =>
-        (GetAsyncKeyState(0x5B) & 0x8000) != 0 || (GetAsyncKeyState(0x5C) & 0x8000) != 0;
+        IsKeyDown(0x5B) || IsKeyDown(0x5C);
+
+    /// <summary>
+    /// Checks live hardware key/mouse button state for global Push-to-Mute / Push-to-Talk without
+    /// installing any low-level hook. Does not block extra held keys (e.g. Shift/Ctrl while gaming).
+    /// </summary>
+    public static bool IsBindingPressed(HotKeyBinding binding)
+    {
+        if (!binding.IsPushKeyEnabled) return false;
+        if (!IsKeyDown((int)binding.Key)) return false;
+
+        if ((binding.Modifiers & HotKeyModifiers.Control) != 0 && !ControlKeyDown()) return false;
+        if ((binding.Modifiers & HotKeyModifiers.Shift) != 0 && !ShiftKeyDown()) return false;
+        if ((binding.Modifiers & HotKeyModifiers.Alt) != 0 && !AltKeyDown()) return false;
+        if ((binding.Modifiers & HotKeyModifiers.Win) != 0 && !WinKeyDown()) return false;
+        return true;
+    }
 }

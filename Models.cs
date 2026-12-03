@@ -5,7 +5,7 @@ namespace AudioProfileSwitcher;
 
 public static class AppInfo
 {
-    public const string Version = "1.7.0";
+    public const string Version = "1.8.0";
     public const string ReleasesPageUrl = "https://github.com/chryow/AudioProfileSwitcher/releases";
     public const string LatestReleaseApiUrl = "https://api.github.com/repos/chryow/AudioProfileSwitcher/releases/latest";
     public const string LightweightAssetName = "AudioProfileSwitcher.exe";
@@ -30,12 +30,17 @@ public enum Keys
     KeyCode = 0x0000FFFF,
     Modifiers = unchecked((int)0xFFFF0000),
     None = 0,
+    MButton = 4,
+    XButton1 = 5,
+    XButton2 = 6,
     Back = 8,
     Tab = 9,
     Enter = 13,
     ShiftKey = 16,
     ControlKey = 17,
     Menu = 18,
+    Pause = 19,
+    Capital = 20,
     Escape = 27,
     Space = 32,
     PageUp = 33,
@@ -60,6 +65,16 @@ public enum Keys
     NumPad5 = 101, NumPad6 = 102, NumPad7 = 103, NumPad8 = 104, NumPad9 = 105,
     F1 = 112, F2 = 113, F3 = 114, F4 = 115, F5 = 116, F6 = 117,
     F7 = 118, F8 = 119, F9 = 120, F10 = 121, F11 = 122, F12 = 123,
+    F13 = 124, F14 = 125, F15 = 126, F16 = 127, F17 = 128, F18 = 129,
+    F19 = 130, F20 = 131, F21 = 132, F22 = 133, F23 = 134, F24 = 135,
+    Scroll = 145,
+    LShiftKey = 160,
+    RShiftKey = 161,
+    LControlKey = 162,
+    RControlKey = 163,
+    LMenu = 164,
+    RMenu = 165,
+    Oemtilde = 192,
     Shift = 0x00010000,
     Control = 0x00020000,
     Alt = 0x00040000
@@ -78,6 +93,13 @@ public enum HotKeyModifiers : uint
 }
 
 public enum HotKeyTarget { Card, Output, Input, Mute, ToggleWindow }
+
+public enum MicMuteMode
+{
+    Toggle = 0,
+    PushToMute = 1,
+    PushToTalk = 2
+}
 
 public enum FallbackMode
 {
@@ -101,7 +123,31 @@ public class HotKeyBinding
     public Keys Key { get; set; } = Keys.A;
 
     [JsonIgnore]
-    public bool IsEnabled => Key != Keys.None && Modifiers != HotKeyModifiers.None;
+    public bool IsEnabled => Key != Keys.None && Modifiers != HotKeyModifiers.None && !IsMouseButton(Key);
+
+    /// <summary>Push-to-Mute / Push-to-Talk allows modifier-free keys and side/middle mouse buttons.</summary>
+    [JsonIgnore]
+    public bool IsPushKeyEnabled => Key != Keys.None;
+
+    public static bool IsMouseButton(Keys key) =>
+        key is Keys.MButton or Keys.XButton1 or Keys.XButton2;
+
+    public static string FormatKeyName(Keys key) => key switch
+    {
+        >= Keys.D0 and <= Keys.D9 => ((int)key - (int)Keys.D0).ToString(),
+        Keys.MButton => "Mouse 3",
+        Keys.XButton1 => "Mouse 4",
+        Keys.XButton2 => "Mouse 5",
+        Keys.Oemtilde => "`",
+        Keys.Capital => "CapsLock",
+        Keys.LControlKey => "Left Ctrl",
+        Keys.RControlKey => "Right Ctrl",
+        Keys.LShiftKey => "Left Shift",
+        Keys.RShiftKey => "Right Shift",
+        Keys.LMenu => "Left Alt",
+        Keys.RMenu => "Right Alt",
+        _ => key.ToString()
+    };
 
     public string FormatModifiers()
     {
@@ -113,16 +159,21 @@ public class HotKeyBinding
         return string.Join(" + ", parts);
     }
 
-    public string Format()
+    public string Format(bool allowNoModifiers = false)
     {
-        if (!IsEnabled) return "Disabled";
-        string key = Key >= Keys.D0 && Key <= Keys.D9 ? ((int)Key - (int)Keys.D0).ToString() : Key.ToString();
+        bool active = allowNoModifiers ? IsPushKeyEnabled : IsEnabled;
+        if (!active) return "Disabled";
+        string key = FormatKeyName(Key);
         var mods = FormatModifiers();
         return mods.Length == 0 ? key : mods + " + " + key;
     }
 
-    public bool SameAs(HotKeyBinding other) =>
-        IsEnabled && other.IsEnabled && Modifiers == other.Modifiers && Key == other.Key;
+    public bool SameAs(HotKeyBinding other, bool allowNoModifiers = false)
+    {
+        bool a = allowNoModifiers ? IsPushKeyEnabled : IsEnabled;
+        bool b = allowNoModifiers ? other.IsPushKeyEnabled : other.IsEnabled;
+        return a && b && Modifiers == other.Modifiers && Key == other.Key;
+    }
 }
 
 public class CycleDeviceEntry
@@ -209,6 +260,10 @@ public class AppConfig
     public Guid? VoiceInputDeviceId { get; set; }
     public string VoiceInputDeviceName { get; set; } = "Default";
     public int VoiceConfidencePercent { get; set; } = 78;
+    public MicMuteMode MicMuteMode { get; set; } = MicMuteMode.Toggle;
+    public int PushReleaseDelayMs { get; set; } = 150;
+    public bool MicVolumeLockEnabled { get; set; }
+    public int MicVolumeLockPercent { get; set; } = 85;
     public bool AutoCheckUpdates { get; set; } = true;
     public bool TrayHintShown { get; set; }
 }
@@ -272,7 +327,8 @@ public sealed record AudioSnapshot(
     string? InName,
     bool MicMuted,
     Guid? DefaultCommOut = null,
-    string? CommOutName = null)
+    string? CommOutName = null,
+    int? InputVolumePercent = null)
 {
     /// <summary>Zero-allocation structural state comparison for UI/device-change detection.</summary>
     public bool EqualsState(AudioSnapshot? other)
@@ -281,6 +337,7 @@ public sealed record AudioSnapshot(
         if (other is null) return false;
 
         if (MicMuted != other.MicMuted ||
+            InputVolumePercent != other.InputVolumePercent ||
             DefaultOut != other.DefaultOut ||
             DefaultCommOut != other.DefaultCommOut ||
             DefaultIn != other.DefaultIn)

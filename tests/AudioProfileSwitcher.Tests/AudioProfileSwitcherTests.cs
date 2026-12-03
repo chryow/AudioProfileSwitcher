@@ -759,4 +759,156 @@ public sealed class AudioProfileSwitcherTests
         Assert.False(ProfileLogic.IsPathStrictlyInsideDirectory(traversal, baseDir));
         Assert.False(ProfileLogic.IsPathStrictlyInsideDirectory(baseDir, baseDir));
     }
+
+    [Fact]
+    public void ResolveEffectiveMicLockTarget_RespectsEnabledFlagCardPresetAndClamping()
+    {
+        var cardWithPreset = new AudioCard { Name = "Desk", InputVolume = 62 };
+        var cardWithoutPreset = new AudioCard { Name = "Headset", InputVolume = null };
+        var cardOutOfRange = new AudioCard { Name = "Loud", InputVolume = 135 };
+
+        Assert.Null(ProfileLogic.ResolveEffectiveMicLockTarget(false, 85, cardWithPreset));
+        Assert.Equal(85, ProfileLogic.ResolveEffectiveMicLockTarget(true, 85, null));
+        Assert.Equal(85, ProfileLogic.ResolveEffectiveMicLockTarget(true, 85, cardWithoutPreset));
+        Assert.Equal(62, ProfileLogic.ResolveEffectiveMicLockTarget(true, 85, cardWithPreset));
+        Assert.Equal(100, ProfileLogic.ResolveEffectiveMicLockTarget(true, 85, cardOutOfRange));
+        Assert.Equal(0, ProfileLogic.ResolveEffectiveMicLockTarget(true, -12, null));
+    }
+
+    [Theory]
+    [InlineData(0.85f, 85, false)]
+    [InlineData(0.854f, 85, false)]
+    [InlineData(0.842f, 85, false)]
+    [InlineData(0.861f, 85, true)]
+    [InlineData(0.839f, 85, true)]
+    [InlineData(1.00f, 85, true)]
+    [InlineData(0.00f, 0, false)]
+    [InlineData(0.02f, 0, true)]
+    [InlineData(float.NaN, 85, false)]
+    [InlineData(float.PositiveInfinity, 85, false)]
+    [InlineData(float.NegativeInfinity, 85, false)]
+    public void ShouldEnforceMicVolumeLock_UsesOnePercentDeadbandAndGuardsNaN(
+        float currentScalar, int targetPercent, bool expected)
+    {
+        Assert.Equal(expected, ProfileLogic.ShouldEnforceMicVolumeLock(currentScalar, targetPercent));
+    }
+
+    [Fact]
+    public void PushMicStateMachine_PushToMute_PreservesPreHoldStateAndReleaseDelayTail()
+    {
+        var sm = new PushMicStateMachine { ReleaseDelayMs = 150 };
+        Assert.Null(sm.SetMode(MicMuteMode.PushToMute));
+        Assert.Equal(MicMuteMode.PushToMute, sm.Mode);
+        Assert.False(sm.IsEngaged);
+
+        // Idle -> no transition
+        Assert.Null(sm.Update(isKeyDown: false, nowMs: 1000, currentMicMuted: false));
+
+        // Hold while unmuted -> mutes immediately
+        Assert.Equal(true, sm.Update(isKeyDown: true, nowMs: 1100, currentMicMuted: false));
+        Assert.True(sm.IsEngaged);
+        Assert.Null(sm.Update(isKeyDown: true, nowMs: 1200, currentMicMuted: true));
+
+        // Release starts 150ms tail
+        Assert.Null(sm.Update(isKeyDown: false, nowMs: 1300, currentMicMuted: true));
+        Assert.Null(sm.Update(isKeyDown: false, nowMs: 1400, currentMicMuted: true));
+
+        // Re-pressing before tail expires cancels the release
+        Assert.Null(sm.Update(isKeyDown: true, nowMs: 1420, currentMicMuted: true));
+        Assert.True(sm.IsEngaged);
+
+        // Release again and wait full 150ms -> restores unmuted (pre-hold state)
+        Assert.Null(sm.Update(isKeyDown: false, nowMs: 1500, currentMicMuted: true));
+        Assert.Equal(false, sm.Update(isKeyDown: false, nowMs: 1650, currentMicMuted: true));
+        Assert.False(sm.IsEngaged);
+
+        // Hold while ALREADY muted -> restores muted state on release (with 0ms tail)
+        sm.ReleaseDelayMs = 0;
+        Assert.Equal(true, sm.Update(isKeyDown: true, nowMs: 2000, currentMicMuted: true));
+        Assert.Equal(true, sm.Update(isKeyDown: false, nowMs: 2050, currentMicMuted: true));
+    }
+
+    [Fact]
+    public void PushMicStateMachine_PushToTalk_EnforcesRestingMuteTailAndCleanShutdownRestore()
+    {
+        var sm = new PushMicStateMachine { ReleaseDelayMs = 150 };
+
+        // Entering PTT requests resting mute
+        Assert.Equal(true, sm.SetMode(MicMuteMode.PushToTalk));
+        Assert.False(sm.IsEngaged);
+
+        // Holding opens mic
+        Assert.Equal(false, sm.Update(isKeyDown: true, nowMs: 500, currentMicMuted: true));
+        Assert.True(sm.IsEngaged);
+
+        // Releasing waits out tail before re-muting
+        Assert.Null(sm.Update(isKeyDown: false, nowMs: 700, currentMicMuted: false));
+        Assert.Null(sm.Update(isKeyDown: false, nowMs: 800, currentMicMuted: false));
+        Assert.Equal(true, sm.Update(isKeyDown: false, nowMs: 850, currentMicMuted: false));
+        Assert.False(sm.IsEngaged);
+
+        // Shutdown while in PTT restores unmuted so user is never left stranded muted
+        Assert.Equal(false, sm.GetShutdownRestoreMute());
+
+        // Switching back to Toggle also cleanly unmutes
+        Assert.Equal(false, sm.SetMode(MicMuteMode.Toggle));
+        Assert.Null(sm.GetShutdownRestoreMute());
+    }
+
+    [Fact]
+    public void PushMicStateMachine_RestoresPreHoldStateIfInterruptedWhileHoldingPushToMute()
+    {
+        var sm = new PushMicStateMachine { ReleaseDelayMs = 150 };
+        sm.SetMode(MicMuteMode.PushToMute);
+        Assert.Equal(true, sm.Update(isKeyDown: true, nowMs: 100, currentMicMuted: false));
+        Assert.Equal(false, sm.GetShutdownRestoreMute());
+        Assert.Equal(false, sm.SetMode(MicMuteMode.Toggle));
+    }
+
+    [Fact]
+    public void HotKeyBinding_AndConflictCheck_SupportSingleKeysAndMouseButtonsInPushMode()
+    {
+        var singleV = new HotKeyBinding { Modifiers = HotKeyModifiers.None, Key = Keys.V };
+        Assert.False(singleV.IsEnabled);
+        Assert.True(singleV.IsPushKeyEnabled);
+        Assert.Equal("Disabled", singleV.Format(allowNoModifiers: false));
+        Assert.Equal("V", singleV.Format(allowNoModifiers: true));
+
+        var mouse4 = new HotKeyBinding { Modifiers = HotKeyModifiers.None, Key = Keys.XButton1 };
+        Assert.False(mouse4.IsEnabled);
+        Assert.True(mouse4.IsPushKeyEnabled);
+        Assert.True(HotKeyBinding.IsMouseButton(Keys.XButton1));
+        Assert.Equal("Mouse 4", mouse4.Format(allowNoModifiers: true));
+
+        var ctrlMouse5 = new HotKeyBinding { Modifiers = HotKeyModifiers.Control, Key = Keys.XButton2 };
+        Assert.False(ctrlMouse5.IsEnabled);
+        Assert.True(ctrlMouse5.IsPushKeyEnabled);
+        Assert.Equal("Ctrl + Mouse 5", ctrlMouse5.Format(allowNoModifiers: true));
+
+        var cfg = new AppConfig
+        {
+            MicMuteMode = MicMuteMode.PushToTalk,
+            CardHotKey = new HotKeyBinding { Modifiers = HotKeyModifiers.Control | HotKeyModifiers.Shift, Key = Keys.A }
+        };
+
+        Assert.Null(ProfileLogic.FindHotKeyConflict(cfg, HotKeyTarget.Mute, singleV));
+        Assert.Null(ProfileLogic.FindHotKeyConflict(cfg, HotKeyTarget.Mute, mouse4));
+        Assert.Equal("Cycle Cards", ProfileLogic.FindHotKeyConflict(cfg, HotKeyTarget.Mute,
+            new HotKeyBinding { Modifiers = HotKeyModifiers.Control | HotKeyModifiers.Shift, Key = Keys.A }));
+    }
+
+    [Fact]
+    public void MigrateConfig_ClampsMicGuardBounds()
+    {
+        var cfg = new AppConfig
+        {
+            PushReleaseDelayMs = 999,
+            MicVolumeLockPercent = -5
+        };
+
+        Assert.True(ProfileLogic.MigrateConfig(cfg));
+        Assert.Equal(500, cfg.PushReleaseDelayMs);
+        Assert.Equal(0, cfg.MicVolumeLockPercent);
+    }
 }
+
