@@ -25,6 +25,9 @@ public sealed class MainForm : Form
     private readonly System.Windows.Forms.Timer _statusTimer = new() { Interval = 6000 };
     private readonly System.Windows.Forms.Timer _debounceTimer = new() { Interval = 2000 };
     private readonly System.Windows.Forms.Timer _recoveryTimer = new() { Interval = 1000 };
+    private readonly System.Windows.Forms.Timer _pushMicTimer = new() { Interval = 25 };
+    private readonly PushMicStateMachine _pushMic = new();
+    private readonly CaptureMouseMessageFilter _mouseCaptureFilter;
     private readonly bool _startMinimized;
     private readonly string? _updatedToVersion;
 
@@ -37,8 +40,15 @@ public sealed class MainForm : Form
     private readonly Panel _statusDot;
     private readonly ModernButton _gearBtn;
     private readonly Dictionary<HotKeyTarget, ModernButton> _hkButtons = new();
+    private Label _muteHotKeyLabel = null!;
     private Label _jumpLabel = null!;
     private DarkCombo _fallbackCombo = null!;
+    private DarkCombo _micMuteModeCombo = null!;
+    private DarkSlider _pushDelaySlider = null!;
+    private Label _pushDelayValueLbl = null!;
+    private ToggleSwitch _micLockToggle = null!;
+    private DarkSlider _micLockSlider = null!;
+    private Label _micLockValueLbl = null!;
     private DarkCombo _muteBannerPosCombo = null!;
     private ToggleSwitch _voiceToggle = null!;
     private DarkTextBox _voiceWakeBox = null!;
@@ -56,10 +66,15 @@ public sealed class MainForm : Form
 
     private bool _settingsOpen;
     private bool _updatingFallbackCombo;
+    private bool _updatingMicGuardControls;
     private bool _updatingBannerPosCombo;
     private bool _updatingVoiceControls;
     private bool _voiceListening;
     private string _voiceStatusText = "Disabled";
+    private bool _mouseFilterActive;
+    private bool? _pendingPushMuteTarget;
+    private bool _pendingPushMuteChime;
+    private bool _pushMuteRunning;
     private ReleaseCheckResult? _availableUpdate;
     private Rectangle _updatePillRect = Rectangle.Empty;
     private bool _updatePillHover;
@@ -79,9 +94,37 @@ public sealed class MainForm : Form
         public override string ToString() => Label;
     }
 
+    private sealed record MicMuteModeChoice(MicMuteMode Mode, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
     private sealed record BannerPosChoice(MuteBannerPosition Position, string Label)
     {
         public override string ToString() => Label;
+    }
+
+    /// <summary>Captures Mouse 3/4/5 (MButton/XButton1/XButton2) ONLY while rebinding a Push-to-Mute / Push-to-Talk key.</summary>
+    private sealed class CaptureMouseMessageFilter(Action<Keys> onMouseKey) : IMessageFilter
+    {
+        private const int WM_MBUTTONDOWN = 0x0207;
+        private const int WM_XBUTTONDOWN = 0x020B;
+
+        public bool PreFilterMessage(ref Message m)
+        {
+            if (m.Msg == WM_MBUTTONDOWN)
+            {
+                onMouseKey(Keys.MButton);
+                return true;
+            }
+            if (m.Msg == WM_XBUTTONDOWN)
+            {
+                int button = (int)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+                if (button == 1) { onMouseKey(Keys.XButton1); return true; }
+                if (button == 2) { onMouseKey(Keys.XButton2); return true; }
+            }
+            return false;
+        }
     }
 
     public MainForm(bool startMinimized = false, string? updatedToVersion = null)
@@ -91,6 +134,7 @@ public sealed class MainForm : Form
         _config = _store.Load();
         _hotKeys = new HotKeyService();
         _refreshCoalescer = new SingleFlightCoalescer(ExecuteRefreshPassAsync);
+        _mouseCaptureFilter = new CaptureMouseMessageFilter(OnCaptureMouseButton);
 
         // ---- window ----
         AutoScaleDimensions = new SizeF(96F, 96F);
@@ -414,6 +458,7 @@ public sealed class MainForm : Form
             _ = RefreshStateAsync(allowAutoEvents: true);
         };
         _audio.StateChanged += OnCoreAudioStateChanged;
+        _audio.MicVolumeLockRestored += OnMicVolumeLockRestored;
         _voice.CommandRecognized += OnVoiceCommandRecognized;
         _voice.StatusChanged += OnVoiceStatusChanged;
 
@@ -425,13 +470,18 @@ public sealed class MainForm : Form
             RegisterAllHotKeys(force: true);
             _ = ForceRefreshAsync();
             SyncVoiceControl();
+            SyncMicVolumeLock(applyImmediately: true);
         };
+        _pushMicTimer.Tick += (_, _) => TickPushMic();
 
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         SystemEvents.SessionSwitch += OnSessionSwitch;
 
         // ---- go ----
+        _pushMic.ReleaseDelayMs = Math.Clamp(_config.PushReleaseDelayMs, 0, 500);
+        SyncMicVolumeLock(applyImmediately: true);
         RenderCards();
+        InitializePushMicModeOnStartup();
         _ = RefreshStateAsync(allowAutoEvents: false, force: true);
         _pollTimer.Tick += (_, _) => _ = RefreshStateAsync(allowAutoEvents: true);
         _pollTimer.Start();
@@ -607,21 +657,30 @@ public sealed class MainForm : Form
         CaptureWindowBounds(persist: true);
 
         _audio.StateChanged -= OnCoreAudioStateChanged;
+        _audio.MicVolumeLockRestored -= OnMicVolumeLockRestored;
         _voice.CommandRecognized -= OnVoiceCommandRecognized;
         _voice.StatusChanged -= OnVoiceStatusChanged;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         SystemEvents.SessionSwitch -= OnSessionSwitch;
+
+        if (_mouseFilterActive)
+        {
+            Application.RemoveMessageFilter(_mouseCaptureFilter);
+            _mouseFilterActive = false;
+        }
 
         _eventCoalesceTimer.Stop();
         _pollTimer.Stop();
         _statusTimer.Stop();
         _debounceTimer.Stop();
         _recoveryTimer.Stop();
+        _pushMicTimer.Stop();
         _eventCoalesceTimer.Dispose();
         _pollTimer.Dispose();
         _statusTimer.Dispose();
         _debounceTimer.Dispose();
         _recoveryTimer.Dispose();
+        _pushMicTimer.Dispose();
         _voice.Dispose();
         _hotKeys.Dispose();
         _osd.Close();
@@ -630,6 +689,11 @@ public sealed class MainForm : Form
         _tray.Dispose();
         _trayMenu.Dispose();
         _tip.Dispose();
+
+        var restoreMute = _pushMic.GetShutdownRestoreMute();
+        if (restoreMute.HasValue)
+            _audio.TrySetMuteBestEffortOnShutdown(restoreMute.Value);
+
         _audio.Dispose();
         base.OnFormClosing(e);
     }
@@ -785,7 +849,7 @@ public sealed class MainForm : Form
         AddHotKeyRow(hkGrid, "Cycle Cards", HotKeyTarget.Card);
         AddHotKeyRow(hkGrid, "Cycle Output", HotKeyTarget.Output);
         AddHotKeyRow(hkGrid, "Cycle Input", HotKeyTarget.Input);
-        AddHotKeyRow(hkGrid, "Toggle Mic Mute", HotKeyTarget.Mute);
+        _muteHotKeyLabel = AddHotKeyRow(hkGrid, TargetName(HotKeyTarget.Mute), HotKeyTarget.Mute);
         AddHotKeyRow(hkGrid, "Show / Hide Window", HotKeyTarget.ToggleWindow);
 
         _jumpLabel = MakeRowLabel("", 36);
@@ -798,6 +862,116 @@ public sealed class MainForm : Form
             RefreshCardSlots();
         }));
         stack.Controls.Add(WrapSectionCard(hkGrid));
+
+        // ---- Section 2: Microphone Guard (Push-to-Mute / Push-to-Talk & Anti-AGC Volume Lock) ----
+        var micGuardGrid = MakeSectionGrid();
+        AddSectionTitle(micGuardGrid, "MICROPHONE GUARD  ·  PUSH MODE & VOLUME LOCK");
+
+        micGuardGrid.Controls.Add(MakeRowLabel("Mic key mode", 34));
+        _micMuteModeCombo = new DarkCombo { Size = new Size(146, 26), Anchor = AnchorStyles.Right };
+        _micMuteModeCombo.Items.Add(new MicMuteModeChoice(MicMuteMode.Toggle, "Toggle (press)"));
+        _micMuteModeCombo.Items.Add(new MicMuteModeChoice(MicMuteMode.PushToMute, "Push-to-Mute"));
+        _micMuteModeCombo.Items.Add(new MicMuteModeChoice(MicMuteMode.PushToTalk, "Push-to-Talk"));
+        _micMuteModeCombo.SelectedIndexChanged += (_, _) =>
+        {
+            if (_updatingMicGuardControls || _micMuteModeCombo.SelectedItem is not MicMuteModeChoice choice) return;
+            SetMicMuteMode(choice.Mode, saveAndAnnounce: true);
+        };
+        micGuardGrid.Controls.Add(_micMuteModeCombo);
+
+        micGuardGrid.Controls.Add(MakeRowLabel("Push release delay", 30));
+        var delayPanel = new Panel { Size = new Size(146, 26), Anchor = AnchorStyles.Right, BackColor = Theme.Sheet };
+        _pushDelaySlider = new DarkSlider
+        {
+            Minimum = 0,
+            Maximum = 500,
+            Value = Math.Clamp(_config.PushReleaseDelayMs, 0, 500),
+            Location = new Point(0, 1),
+            Size = new Size(94, 24)
+        };
+        _pushDelayValueLbl = new Label
+        {
+            Text = $"{_pushDelaySlider.Value} ms",
+            Font = Theme.MonoBold,
+            ForeColor = Theme.Ink,
+            BackColor = Theme.Sheet,
+            Location = new Point(96, 3),
+            Size = new Size(50, 20),
+            TextAlign = ContentAlignment.MiddleRight
+        };
+        _pushDelaySlider.ValueChanged += (_, _) =>
+        {
+            _pushDelayValueLbl.Text = $"{_pushDelaySlider.Value} ms";
+            if (_updatingMicGuardControls) return;
+            _config.PushReleaseDelayMs = _pushDelaySlider.Value;
+            _pushMic.ReleaseDelayMs = _config.PushReleaseDelayMs;
+            Save();
+        };
+        delayPanel.Controls.Add(_pushDelaySlider);
+        delayPanel.Controls.Add(_pushDelayValueLbl);
+        micGuardGrid.Controls.Add(delayPanel);
+
+        micGuardGrid.Controls.Add(MakeRowLabel("Lock mic volume (anti-AGC)", 32));
+        _micLockToggle = NewToggle(_config.MicVolumeLockEnabled, on =>
+        {
+            if (_updatingMicGuardControls) return;
+            _config.MicVolumeLockEnabled = on;
+            Save();
+            RefreshMicGuardControls();
+            SyncMicVolumeLock(applyImmediately: true);
+            UpdateNow();
+            int targetPct = GetEffectiveMicLockTarget() ?? _config.MicVolumeLockPercent;
+            SetStatus(on ? $"Mic volume locked at {targetPct}%" : "Mic volume lock disabled", false);
+        });
+        micGuardGrid.Controls.Add(_micLockToggle);
+
+        micGuardGrid.Controls.Add(MakeRowLabel("Locked mic level", 30));
+        var lockPanel = new Panel { Size = new Size(146, 26), Anchor = AnchorStyles.Right, BackColor = Theme.Sheet };
+        _micLockSlider = new DarkSlider
+        {
+            Minimum = 0,
+            Maximum = 100,
+            Value = Math.Clamp(_config.MicVolumeLockPercent, 0, 100),
+            Location = new Point(0, 1),
+            Size = new Size(106, 24)
+        };
+        _micLockValueLbl = new Label
+        {
+            Text = $"{_micLockSlider.Value}%",
+            Font = Theme.MonoBold,
+            ForeColor = Theme.Ink,
+            BackColor = Theme.Sheet,
+            Location = new Point(108, 3),
+            Size = new Size(38, 20),
+            TextAlign = ContentAlignment.MiddleRight
+        };
+        _micLockSlider.ValueChanged += (_, _) =>
+        {
+            _micLockValueLbl.Text = $"{_micLockSlider.Value}%";
+            if (_updatingMicGuardControls) return;
+            _config.MicVolumeLockPercent = _micLockSlider.Value;
+            Save();
+            SyncMicVolumeLock(applyImmediately: true);
+            UpdateNow();
+        };
+        lockPanel.Controls.Add(_micLockSlider);
+        lockPanel.Controls.Add(_micLockValueLbl);
+        micGuardGrid.Controls.Add(lockPanel);
+
+        var micGuardHintLbl = new Label
+        {
+            Text = "Push mode accepts single keys (e.g. V, CapsLock) or Mouse 3/4/5.\nVolume lock blocks Discord, Zoom & games from hijacking mic gain; active card mic presets take priority.",
+            Font = Theme.MonoSmall,
+            ForeColor = Theme.Graphite,
+            BackColor = Theme.Sheet,
+            AutoSize = false,
+            Dock = DockStyle.Fill,
+            Height = 46,
+            Margin = new Padding(0, 4, 0, 2)
+        };
+        micGuardGrid.Controls.Add(micGuardHintLbl);
+        micGuardGrid.SetColumnSpan(micGuardHintLbl, 2);
+        stack.Controls.Add(WrapSectionCard(micGuardGrid));
 
         // ---- Section 2: Behavior & Audio Cues ----
         var behGrid = MakeSectionGrid();
@@ -1014,6 +1188,7 @@ public sealed class MainForm : Form
 
         panel.Controls.Add(stack);
         UpdateHotKeyButtons();
+        RefreshMicGuardControls();
         RefreshFallbackCombo();
         RefreshMuteBannerPosCombo();
         RefreshVoiceMicCombo();
@@ -1347,7 +1522,7 @@ public sealed class MainForm : Form
         t.SetColumnSpan(h, 2);
     }
 
-    private void AddHotKeyRow(TableLayoutPanel t, string text, HotKeyTarget target)
+    private Label AddHotKeyRow(TableLayoutPanel t, string text, HotKeyTarget target)
     {
         var btn = new ModernButton(ModernButtonKind.Keycap)
         {
@@ -1359,8 +1534,10 @@ public sealed class MainForm : Form
         btn.LostFocus += (_, _) => { if (_capturing == target) CancelCapture(); };
         _hkButtons[target] = btn;
 
-        t.Controls.Add(MakeRowLabel(text, 30));
+        var lbl = MakeRowLabel(text, 30);
+        t.Controls.Add(lbl);
         t.Controls.Add(btn);
+        return lbl;
     }
 
     private static ToggleSwitch NewToggle(bool value, Action<bool> onChange)
@@ -1552,7 +1729,14 @@ public sealed class MainForm : Form
             commShort = ProfileLogic.ExtractShortDeviceName(_snap.CommOutName) ?? _snap.CommOutName;
         }
         string inText = _snap?.InName ?? "No input device";
-        _liveNow.UpdateLiveState(outText, commShort, inText, _micMuted);
+        int? micLock = GetEffectiveMicLockTarget();
+        string? micModeTag = _config.MicMuteMode switch
+        {
+            MicMuteMode.PushToMute => "PTM",
+            MicMuteMode.PushToTalk => "PTT",
+            _ => null
+        };
+        _liveNow.UpdateLiveState(outText, commShort, inText, _micMuted, micLock, micModeTag);
         UpdateTrayTooltip();
     }
 
@@ -1565,7 +1749,15 @@ public sealed class MainForm : Form
         if (!string.IsNullOrEmpty(_snap?.OutName))
             lines.Add("Out: " + Shorten(_snap.OutName, 34));
         if (!string.IsNullOrEmpty(_snap?.InName))
-            lines.Add("In: " + Shorten(_snap.InName, 28) + (_micMuted ? " [MUTED]" : ""));
+        {
+            var tags = new List<string>(3);
+            if (_config.MicMuteMode == MicMuteMode.PushToMute) tags.Add("PTM");
+            else if (_config.MicMuteMode == MicMuteMode.PushToTalk) tags.Add("PTT");
+            if (GetEffectiveMicLockTarget() is int lockedPct) tags.Add($"LOCK {lockedPct}%");
+            if (_micMuted) tags.Add("MUTED");
+            string suffix = tags.Count > 0 ? " [" + string.Join(" · ", tags) + "]" : "";
+            lines.Add("In: " + Shorten(_snap.InName, 24) + suffix);
+        }
 
         var full = string.Join("\n", lines);
         try { _tray.Text = Shorten(full, 127); }
@@ -1697,6 +1889,8 @@ public sealed class MainForm : Form
         if (isNew) _config.Cards.Add(card);
         Save();
         QueueRender();
+        SyncMicVolumeLock(applyImmediately: true);
+        UpdateNow();
     }
 
     private async Task OpenDeviceFilterDialogAsync()
@@ -1749,13 +1943,20 @@ public sealed class MainForm : Form
         }
     }
 
-    private static string TargetName(HotKeyTarget t) => t switch
+    private bool IsMutePushMode => _config.MicMuteMode != MicMuteMode.Toggle;
+
+    private string TargetName(HotKeyTarget t) => t switch
     {
         HotKeyTarget.Card => "Cycle Cards",
         HotKeyTarget.Output => "Cycle Output",
         HotKeyTarget.Input => "Cycle Input",
         HotKeyTarget.ToggleWindow => "Show / Hide Window",
-        _ => "Toggle Mic Mute"
+        _ => _config.MicMuteMode switch
+        {
+            MicMuteMode.PushToMute => "Push-to-Mute Key",
+            MicMuteMode.PushToTalk => "Push-to-Talk Key",
+            _ => "Toggle Mic Mute"
+        }
     };
 
     private bool RegisterAllHotKeys(bool force = false)
@@ -1767,9 +1968,15 @@ public sealed class MainForm : Form
             ("Cycle Cards", _config.CardHotKey, () => _ = CycleCardAsync()),
             ("Cycle Output", _config.OutputHotKey, () => _ = CycleOutputAsync()),
             ("Cycle Input", _config.InputHotKey, () => _ = CycleInputAsync()),
-            ("Toggle Mic Mute", _config.MuteHotKey, () => _ = ToggleMicMuteAsync()),
             ("Show / Hide Window", _config.ToggleWindowHotKey, ToggleWindowVisibility)
         };
+
+        // In Push-to-Mute / Push-to-Talk mode, the mute binding is monitored via live GetAsyncKeyState polling
+        // instead of Win32 RegisterHotKey so modifier-free keys, Mouse 3/4/5, and press+release hold detection work everywhere.
+        if (!IsMutePushMode)
+        {
+            items.Add(("Toggle Mic Mute", _config.MuteHotKey, () => _ = ToggleMicMuteAsync()));
+        }
 
         if (_config.JumpHotKeysEnabled && _config.CardHotKey.IsEnabled)
         {
@@ -1795,12 +2002,17 @@ public sealed class MainForm : Form
 
     private void UpdateHotKeyButtons()
     {
+        if (_muteHotKeyLabel != null)
+            _muteHotKeyLabel.Text = TargetName(HotKeyTarget.Mute);
+
         foreach (var (target, btn) in _hkButtons)
         {
+            bool allowNoMod = target == HotKeyTarget.Mute && IsMutePushMode;
             var b = GetBinding(target);
+            bool active = allowNoMod ? b.IsPushKeyEnabled : b.IsEnabled;
             btn.Active = false;
-            btn.Text = b.Format();
-            btn.ForeColor = b.IsEnabled ? Theme.TextPrimary : Theme.TextMuted;
+            btn.Text = b.Format(allowNoMod);
+            btn.ForeColor = active ? Theme.TextPrimary : Theme.TextMuted;
         }
         _jumpLabel.Text = _config.CardHotKey.IsEnabled
             ? $"Jump straight to card N with {_config.CardHotKey.FormatModifiers()} + 1-9"
@@ -1810,21 +2022,40 @@ public sealed class MainForm : Form
     private void BeginCapture(HotKeyTarget target)
     {
         _capturing = target;
+        _pushMicTimer.Stop();
         _hotKeys.UnregisterAll();
         UpdateHotKeyButtons();
+
+        bool allowPush = target == HotKeyTarget.Mute && IsMutePushMode;
+        if (allowPush && !_mouseFilterActive)
+        {
+            Application.AddMessageFilter(_mouseCaptureFilter);
+            _mouseFilterActive = true;
+        }
+
         var btn = _hkButtons[target];
         btn.Active = true;
-        btn.Text = "Press keys…";
+        btn.Text = allowPush ? "Key / Mouse 3-5…" : "Press keys…";
         btn.ForeColor = Theme.AccentEnd;
-        SetStatus("Press shortcut (Backspace/Del to disable, Esc to cancel)", false);
+        SetStatus(allowPush
+            ? "Press any key or Mouse 3/4/5 (Backspace/Del to disable, Esc to cancel)"
+            : "Press shortcut (Backspace/Del to disable, Esc to cancel)", false);
     }
 
     private bool EndCapture()
     {
+        if (_mouseFilterActive)
+        {
+            Application.RemoveMessageFilter(_mouseCaptureFilter);
+            _mouseFilterActive = false;
+        }
+
         _capturing = null;
         UpdateHotKeyButtons();
         RefreshCardSlots();
-        return RegisterAllHotKeys(force: true);
+        bool ok = RegisterAllHotKeys(force: true);
+        UpdatePushMicTimerState();
+        return ok;
     }
 
     private void CancelCapture()
@@ -1832,6 +2063,29 @@ public sealed class MainForm : Form
         if (_capturing == null) return;
         EndCapture();
         SetStatus("Rebind cancelled", false);
+    }
+
+    private void OnCaptureMouseButton(Keys mouseKey)
+    {
+        if (_capturing != HotKeyTarget.Mute || !IsMutePushMode) return;
+
+        var mods = HotKeyModifiers.None;
+        if (Native.ControlKeyDown()) mods |= HotKeyModifiers.Control;
+        if (Native.ShiftKeyDown()) mods |= HotKeyModifiers.Shift;
+        if (Native.AltKeyDown()) mods |= HotKeyModifiers.Alt;
+        if (Native.WinKeyDown()) mods |= HotKeyModifiers.Win;
+
+        var binding = new HotKeyBinding { Modifiers = mods, Key = mouseKey };
+        var clash = ProfileLogic.FindHotKeyConflict(_config, HotKeyTarget.Mute, binding);
+        if (clash != null)
+        {
+            SetStatus($"{binding.Format(allowNoModifiers: true)} is already used for \"{clash}\"", true);
+            return;
+        }
+
+        SetBinding(HotKeyTarget.Mute, binding);
+        Save();
+        if (EndCapture()) SetStatus($"{TargetName(HotKeyTarget.Mute)} → {binding.Format(allowNoModifiers: true)}", false);
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -1872,7 +2126,8 @@ public sealed class MainForm : Form
             return true;
         }
 
-        if (mods == HotKeyModifiers.None)
+        bool allowNoMod = target == HotKeyTarget.Mute && IsMutePushMode;
+        if (mods == HotKeyModifiers.None && !allowNoMod)
         {
             SetStatus("Add at least one modifier (Ctrl, Shift, Alt or Win)", true);
             return true;
@@ -1882,14 +2137,220 @@ public sealed class MainForm : Form
         var clash = ProfileLogic.FindHotKeyConflict(_config, target, binding);
         if (clash != null)
         {
-            SetStatus($"{binding.Format()} is already used for \"{clash}\"", true);
+            SetStatus($"{binding.Format(allowNoMod)} is already used for \"{clash}\"", true);
             return true;
         }
 
         SetBinding(target, binding);
         Save();
-        if (EndCapture()) SetStatus($"{TargetName(target)} → {binding.Format()}", false);
+        if (EndCapture()) SetStatus($"{TargetName(target)} → {binding.Format(allowNoMod)}", false);
         return true;
+    }
+
+    // =========================================================================================
+    // Microphone Guard: Anti-AGC Volume Lock & Global Push-to-Mute / Push-to-Talk
+    // =========================================================================================
+
+    private void RefreshMicGuardControls()
+    {
+        if (_micMuteModeCombo == null) return;
+        _updatingMicGuardControls = true;
+        try
+        {
+            int idx = _micMuteModeCombo.Items.Cast<MicMuteModeChoice>()
+                .ToList()
+                .FindIndex(c => c.Mode == _config.MicMuteMode);
+            _micMuteModeCombo.SelectedIndex = idx >= 0 ? idx : 0;
+
+            int delay = Math.Clamp(_config.PushReleaseDelayMs, 0, 500);
+            _pushDelaySlider.Value = delay;
+            _pushDelaySlider.Enabled = IsMutePushMode;
+            _pushDelayValueLbl.Text = $"{delay} ms";
+            _pushDelayValueLbl.ForeColor = IsMutePushMode ? Theme.Ink : Theme.Graphite;
+
+            _micLockToggle.Checked = _config.MicVolumeLockEnabled;
+
+            int lockPct = Math.Clamp(_config.MicVolumeLockPercent, 0, 100);
+            _micLockSlider.Value = lockPct;
+            _micLockSlider.Enabled = _config.MicVolumeLockEnabled;
+            _micLockValueLbl.Text = $"{lockPct}%";
+            _micLockValueLbl.ForeColor = _config.MicVolumeLockEnabled ? Theme.Ink : Theme.Graphite;
+        }
+        finally
+        {
+            _updatingMicGuardControls = false;
+        }
+    }
+
+    private int? GetEffectiveMicLockTarget()
+    {
+        var activeCard = _snap != null
+            ? _config.Cards.FirstOrDefault(c => ProfileLogic.CardIsActive(c, _snap))
+            : null;
+        return ProfileLogic.ResolveEffectiveMicLockTarget(
+            _config.MicVolumeLockEnabled,
+            _config.MicVolumeLockPercent,
+            activeCard);
+    }
+
+    private void SyncMicVolumeLock(bool applyImmediately)
+    {
+        _audio.SetMicVolumeLock(GetEffectiveMicLockTarget(), applyImmediately);
+    }
+
+    private void OnMicVolumeLockRestored(int oldPercent, int lockedPercent)
+    {
+        AppLog.Info($"Mic Volume Lock restored capture level from {oldPercent}% back to {lockedPercent}%.");
+        if (IsDisposed || !IsHandleCreated) return;
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                if (IsDisposed) return;
+                SetStatus($"Mic lock blocked change ({oldPercent}% → {lockedPercent}%)", false);
+            }));
+        }
+        catch { }
+    }
+
+    private void InitializePushMicModeOnStartup()
+    {
+        _pushMic.ReleaseDelayMs = Math.Clamp(_config.PushReleaseDelayMs, 0, 500);
+        var initialMute = _pushMic.SetMode(_config.MicMuteMode);
+        UpdatePushMicTimerState();
+        if (initialMute.HasValue)
+        {
+            EnqueuePushMuteTarget(initialMute.Value, playChime: false);
+        }
+    }
+
+    private void SetMicMuteMode(MicMuteMode nextMode, bool saveAndAnnounce)
+    {
+        if (_capturing == HotKeyTarget.Mute) CancelCapture();
+
+        bool changed = _config.MicMuteMode != nextMode;
+        _config.MicMuteMode = nextMode;
+        _pushMic.ReleaseDelayMs = Math.Clamp(_config.PushReleaseDelayMs, 0, 500);
+        var desiredMute = _pushMic.SetMode(nextMode);
+
+        if (saveAndAnnounce && changed) Save();
+
+        RefreshMicGuardControls();
+        UpdateHotKeyButtons();
+        RegisterAllHotKeys(force: true);
+        UpdatePushMicTimerState();
+        UpdateNow();
+
+        if (desiredMute.HasValue)
+        {
+            EnqueuePushMuteTarget(desiredMute.Value, playChime: false);
+        }
+
+        if (!saveAndAnnounce) return;
+
+        if (nextMode == MicMuteMode.Toggle && !_config.MuteHotKey.IsEnabled && _config.MuteHotKey.IsPushKeyEnabled)
+        {
+            SetStatus("Toggle mode needs a modifier hotkey (e.g. Ctrl+Shift+M) — click to rebind", true);
+        }
+        else if (nextMode != MicMuteMode.Toggle && !_config.MuteHotKey.IsPushKeyEnabled)
+        {
+            SetStatus($"Bind a key or Mouse 3/4/5 under Global Hotkeys for {TargetName(HotKeyTarget.Mute)}", true);
+        }
+        else
+        {
+            string modeLabel = nextMode switch
+            {
+                MicMuteMode.PushToMute => $"Push-to-Mute active ({_config.MuteHotKey.Format(allowNoModifiers: true)})",
+                MicMuteMode.PushToTalk => $"Push-to-Talk active — hold {_config.MuteHotKey.Format(allowNoModifiers: true)} to speak",
+                _ => "Mic mode: Toggle"
+            };
+            SetStatus(modeLabel, false);
+            AppLog.Info($"Mic mute mode changed -> {nextMode}.");
+        }
+    }
+
+    private void UpdatePushMicTimerState()
+    {
+        bool shouldRun = IsMutePushMode && _capturing == null && _config.MuteHotKey.IsPushKeyEnabled;
+        if (shouldRun)
+        {
+            if (!_pushMicTimer.Enabled) _pushMicTimer.Start();
+        }
+        else
+        {
+            if (_pushMicTimer.Enabled) _pushMicTimer.Stop();
+        }
+    }
+
+    private void TickPushMic()
+    {
+        if (IsDisposed || _capturing != null || !IsMutePushMode || !_config.MuteHotKey.IsPushKeyEnabled)
+            return;
+
+        bool pressed = Native.IsBindingPressed(_config.MuteHotKey);
+        var transition = _pushMic.Update(pressed, Environment.TickCount64, _micMuted);
+        if (transition.HasValue)
+        {
+            EnqueuePushMuteTarget(transition.Value, playChime: true);
+        }
+    }
+
+    private void EnqueuePushMuteTarget(bool mute, bool playChime)
+    {
+        _pendingPushMuteTarget = mute;
+        _pendingPushMuteChime |= playChime;
+        if (!_pushMuteRunning)
+        {
+            _ = DrainPushMuteQueueAsync();
+        }
+    }
+
+    private async Task DrainPushMuteQueueAsync()
+    {
+        _pushMuteRunning = true;
+        try
+        {
+            while (_pendingPushMuteTarget.HasValue && !IsDisposed)
+            {
+                bool target = _pendingPushMuteTarget.Value;
+                bool playChime = _pendingPushMuteChime;
+                _pendingPushMuteTarget = null;
+                _pendingPushMuteChime = false;
+
+                try
+                {
+                    var res = await _audio.SetMuteAsync(target);
+                    if (IsDisposed) return;
+
+                    if (res.Muted.HasValue)
+                    {
+                        bool muted = res.Muted.Value;
+                        bool changed = muted != _micMuted;
+                        if (res.Snapshot != null)
+                            ApplySnapshot(res.Snapshot, allowAutoEvents: false, force: true);
+                        else
+                            ApplyMuteUi(muted);
+
+                        if (playChime && changed && _config.MuteChimeEnabled)
+                        {
+                            ChimePlayer.Play(muted ? ChimeCue.Muted : ChimeCue.Unmuted, waitForDeviceRouting: false);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Error("Push mic mute transition failed", ex);
+                }
+            }
+        }
+        finally
+        {
+            _pushMuteRunning = false;
+            if (_pendingPushMuteTarget.HasValue && !IsDisposed)
+            {
+                _ = DrainPushMuteQueueAsync();
+            }
+        }
     }
 
     // =========================================================================================
@@ -1901,6 +2362,10 @@ public sealed class MainForm : Form
         ApplyResult result;
         try
         {
+            int? effectiveMicLock = ProfileLogic.ResolveEffectiveMicLockTarget(
+                _config.MicVolumeLockEnabled,
+                _config.MicVolumeLockPercent,
+                card);
             result = await _audio.ApplyAsync(
                 card.OutputId,
                 card.OutputName,
@@ -1909,7 +2374,8 @@ public sealed class MainForm : Form
                 card.CommOutputId,
                 card.CommOutputName,
                 card.OutputVolume,
-                card.InputVolume);
+                card.InputVolume,
+                effectiveMicLock);
         }
         catch (Exception ex)
         {
@@ -2356,8 +2822,19 @@ public sealed class MainForm : Form
 
         ApplyMuteUi(snap.MicMuted);
         RefreshCardStates();
+        SyncMicVolumeLock(applyImmediately: true);
         RefreshVoiceMicCombo();
         SyncVoiceControl();
+
+        if (previous != null &&
+            previous.DefaultIn != snap.DefaultIn &&
+            _config.MicMuteMode == MicMuteMode.PushToTalk &&
+            !_pushMic.IsEngaged &&
+            !_pushMuteRunning &&
+            !snap.MicMuted)
+        {
+            EnqueuePushMuteTarget(true, playChime: false);
+        }
 
         if (allowAutoEvents && previous != null)
         {
@@ -2512,10 +2989,33 @@ public sealed class MainForm : Form
         var muteItem = new ToolStripMenuItem("Toggle Mic Mute")
         {
             Checked = _micMuted,
-            ShortcutKeyDisplayString = _config.MuteHotKey.IsEnabled ? _config.MuteHotKey.Format() : ""
+            ShortcutKeyDisplayString = IsMutePushMode
+                ? (_config.MuteHotKey.IsPushKeyEnabled
+                    ? $"{_config.MuteHotKey.Format(allowNoModifiers: true)} ({(_config.MicMuteMode == MicMuteMode.PushToTalk ? "PTT" : "PTM")})"
+                    : "")
+                : (_config.MuteHotKey.IsEnabled ? _config.MuteHotKey.Format() : "")
         };
         muteItem.Click += (_, _) => _ = ToggleMicMuteAsync();
         items.Add(muteItem);
+
+        items.Add(BuildMicModeSubMenu());
+
+        int effectiveLock = GetEffectiveMicLockTarget() ?? Math.Clamp(_config.MicVolumeLockPercent, 0, 100);
+        var lockItem = new ToolStripMenuItem($"Lock Mic Volume ({effectiveLock}%)")
+        {
+            Checked = _config.MicVolumeLockEnabled
+        };
+        lockItem.Click += (_, _) =>
+        {
+            _config.MicVolumeLockEnabled = !_config.MicVolumeLockEnabled;
+            Save();
+            RefreshMicGuardControls();
+            SyncMicVolumeLock(applyImmediately: true);
+            UpdateNow();
+            int nextPct = GetEffectiveMicLockTarget() ?? Math.Clamp(_config.MicVolumeLockPercent, 0, 100);
+            SetStatus(_config.MicVolumeLockEnabled ? $"Mic volume locked at {nextPct}%" : "Mic volume lock disabled", false);
+        };
+        items.Add(lockItem);
 
         var voiceItem = new ToolStripMenuItem($"Voice Control ({_voiceStatusText})")
         {
@@ -2533,6 +3033,33 @@ public sealed class MainForm : Form
         items.Add(voiceItem);
 
         items.Add("Exit", null, (_, _) => { _allowClose = true; Close(); });
+    }
+
+    private ToolStripMenuItem BuildMicModeSubMenu()
+    {
+        string currentLabel = _config.MicMuteMode switch
+        {
+            MicMuteMode.PushToMute => "Push-to-Mute",
+            MicMuteMode.PushToTalk => "Push-to-Talk",
+            _ => "Toggle"
+        };
+        var root = new ToolStripMenuItem($"Mic Mode ({currentLabel})");
+        root.DropDown.Renderer = new DarkMenuRenderer();
+        root.DropDown.BackColor = Theme.Paper;
+        root.DropDown.ForeColor = Theme.Ink;
+        root.DropDown.Font = Theme.Body;
+
+        void AddMode(string text, MicMuteMode mode)
+        {
+            var item = new ToolStripMenuItem(text) { Checked = _config.MicMuteMode == mode };
+            item.Click += (_, _) => SetMicMuteMode(mode, saveAndAnnounce: true);
+            root.DropDownItems.Add(item);
+        }
+
+        AddMode("Toggle (press)", MicMuteMode.Toggle);
+        AddMode("Push-to-Mute (hold to mute)", MicMuteMode.PushToMute);
+        AddMode("Push-to-Talk (hold to speak)", MicMuteMode.PushToTalk);
+        return root;
     }
 
     private ToolStripMenuItem BuildDeviceSubMenu(string label, bool isOutput)
